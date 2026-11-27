@@ -140,6 +140,12 @@ report the levels are marked with `*` (highlight) and `**` (super).
 
 For Gmail SMTP you should use an App Password (not your regular account password). This requires 2-Step Verification enabled on your Google account.
 
+## Copying releases into Roon
+
+Roon has no URL scheme for artist or album pages, so the report cannot deep-link
+into Roon. The HTML email keeps each release's artist and album in one cell
+(`Artist – Album`); the album title links to the AOTY page.
+
 ## LLM notes
 
 - Default setup uses local Ollama (`LLM_PROVIDER=ollama`) and calls `http://localhost:11434/api/chat`.

@@ -255,7 +255,10 @@ def render_email_html(
         rym_count = int(release.get("rym_rating_count", 0) or 0)
         rym_url = str(release.get("rym_url", "")).strip()
         url = release.get("url", "").strip()
-        album_cell = _esc(album) if not url else f"<a href='{_esc(url)}'>{_esc(album)}</a>"
+        album_cell = _esc(album) if not url else (
+            f"<a href='{_esc(url)}' draggable='false'>{_esc(album)}</a>"
+        )
+        title_cell = f"<strong>{_esc(artist)}</strong> – {album_cell}"
         rym_cell = _metric_chip_html(
             rym_score,
             active=bool(release.get("highlight_rym_score", False)),
@@ -270,7 +273,7 @@ def render_email_html(
         user_score_hot = _float_or_zero(user_score) > 84 and user_reviews > 30
         critic_score_hot = _float_or_zero(critic_score) > 84 and critic_reviews > 5
         release_rows.append(
-            f"<tr{row_class_attr}><td>{_esc(artist)}</td><td>{album_cell}</td>"
+            f"<tr{row_class_attr}><td class='release-title'>{title_cell}</td>"
             f"<td>{_metric_chip_html(artist_plays, active=bool(release.get('highlight_artist_plays', False)), hot=bool(release.get('highlight_artist_plays_super', False)))}</td>"
             f"<td>{_metric_chip_html(user_score, active=bool(release.get('highlight_user_score', False)), hot=user_score_hot)}</td>"
             f"<td>{_metric_chip_html(user_reviews, active=bool(release.get('highlight_user_reviews', False)))}</td>"
@@ -280,7 +283,7 @@ def render_email_html(
             f"<td>{_metric_chip_html(rym_count, active=bool(release.get('highlight_rym_ratings', False)), hot=bool(release.get('highlight_rym_ratings_super', False)))}</td></tr>"
         )
     if not release_rows:
-        release_rows.append("<tr><td colspan='9'>No releases matched the current inclusion rules this run.</td></tr>")
+        release_rows.append("<tr><td colspan='8'>No releases matched the current inclusion rules this run.</td></tr>")
 
     rec_rows: list[str] = []
     for rec in recommendations[:4]:
@@ -391,6 +394,13 @@ def render_email_html(
       color: #7c2d12;
       background: #fff1db;
     }}
+    .release-title {{
+      user-select: all;
+      -webkit-user-select: all;
+    }}
+    .release-title a {{
+      -webkit-user-drag: none;
+    }}
     a {{
       color: #c2410c;
       text-decoration: none;
@@ -480,7 +490,7 @@ def render_email_html(
     </div>
     <div class="section">
       <h2>New Releases This Week (Album of the Year, filtered)</h2>
-      <table><tr><th>Artist</th><th>Album</th><th>Your Artist Plays</th><th>User Score</th><th>User Reviews</th><th>Critic Score</th><th>Critic Reviews</th><th>RYM Score</th><th>RYM Ratings</th></tr>{"".join(release_rows)}</table>
+      <table><tr><th>Artist – Album</th><th>Your Artist Plays</th><th>User Score</th><th>User Reviews</th><th>Critic Score</th><th>Critic Reviews</th><th>RYM Score</th><th>RYM Ratings</th></tr>{"".join(release_rows)}</table>
     </div>
     <div class="section"><h2>Top Artists</h2><table>{top_artists_html}</table></div>
     <div class="section"><h2>Top Albums</h2><table>{top_albums_html}</table></div>

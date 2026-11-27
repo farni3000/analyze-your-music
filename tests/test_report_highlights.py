@@ -90,3 +90,18 @@ def test_html_marks_rym_levels():
     assert "<td><span class='metric-pill metric-hit score-hot'>2500</span></td>" in content
     assert "<td><span class='metric-pill metric-hit'>3.62</span></td>" in content
     assert "<td><span class='metric-pill metric-hit'>1200</span></td>" in content
+
+
+def test_html_release_title_is_single_cell_with_aoty_link_on_album():
+    releases = [
+        {"artist": "Artist A", "album": "Album A", "url": "https://example.com/album-a"},
+        {"artist": "Artist B", "album": "Album B"},
+    ]
+    content = render_email_html("user", _window(), _summary(), [], releases)
+    assert "<th>Artist – Album</th>" in content
+    assert "<th>Artist</th><th>Album</th><th>Your Artist Plays</th>" not in content
+    assert (
+        "<td class='release-title'><strong>Artist A</strong> – "
+        "<a href='https://example.com/album-a' draggable='false'>Album A</a></td>"
+    ) in content
+    assert "<td class='release-title'><strong>Artist B</strong> – Album B</td>" in content

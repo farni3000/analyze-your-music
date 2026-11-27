@@ -203,6 +203,14 @@ inclusion). Thresholds: artist plays `> 10` / super `> 1000`, user score
 `_release_debug_suffix` in the report first. Covered by
 `tests/test_report_highlights.py`.
 
+## Email release rows
+
+The HTML email keeps artist + album in a single `release-title` cell
+(`<strong>Artist</strong> – Album`) so the pair can be selected and copied for
+Roon search. The album name carries the AOTY link (`draggable='false'`); the
+artist stays plain text. RYM links stay on the score chip. Roon has no deep link
+for artist/album pages, so do not add a per-release `roon://` link.
+
 ## Config surface to know
 
 Config fields live in `src/config.py` (`AppConfig`). Notable knobs:
