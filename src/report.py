@@ -99,8 +99,6 @@ def _debug_lines(
     lines.append(f"- Tag sources: {source_text}")
     if recommendations_enabled:
         lines.append(f"- Recommendations: {len(recommendations)}")
-    else:
-        lines.append("- Recommendations: disabled")
     lines.append(f"- Cached artist listen counts: {len(artist_listen_counts)}")
     lines.append("")
     lines.append("### Per-release tags")

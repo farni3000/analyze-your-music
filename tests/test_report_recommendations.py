@@ -37,7 +37,7 @@ def test_markdown_omits_recommendations_when_disabled() -> None:
         recommendations_enabled=False,
     )
     assert "## Album Recommendations" not in content
-    assert "- Recommendations: disabled" in content
+    assert "Recommendations" not in content
 
 
 def test_email_omits_recommendations_section_when_disabled() -> None:
