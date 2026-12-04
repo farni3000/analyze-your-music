@@ -1,5 +1,6 @@
 import os
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,8 @@ class AppConfig:
     aoty_browser_enabled: bool = True
     aoty_browser_headless: bool = False
     aoty_browser_timeout_seconds: int = 40
+    aoty_genres_enabled: bool = True
+    aoty_genres_cache_path: str = ".aoty_genres.json"
     rym_enabled: bool = True
     rym_browser_timeout_seconds: int = 40
     rym_max_artist_lookups: int = 15
@@ -37,6 +40,17 @@ class AppConfig:
     listening_history_path: str = ".listening_history.json"
     listening_history_refresh_days: int = 30
     release_highlight_min_artist_listens: int = 3
+    lastfm_data_source: str = "web"
+    lastfm_sync_enabled: bool = True
+    lastfm_profile_dir: str = ".lastfm_profile"
+    lastfm_sync_lookback_days: int = 30
+    lastfm_sync_max_pages: int = 150
+    lastfm_sync_timeout_seconds: int = 40
+    lastfm_timestamp_offset_minutes: int = -60
+    lastfm_display_timezone: str = ""
+    scrobble_store_path: str = ".scrobbles.jsonl"
+    lastfm_sync_state_path: str = ".lastfm_sync_state.json"
+    recommendations_enabled: bool = False
 
 
 def _load_dotenv(path: str = ".env") -> None:
@@ -89,13 +103,47 @@ def load_config() -> AppConfig:
     listening_history_path = os.getenv("LISTENING_HISTORY_PATH", ".listening_history.json").strip()
     listening_history_refresh_days = int(os.getenv("LISTENING_HISTORY_REFRESH_DAYS", "30"))
     release_highlight_min_artist_listens = int(os.getenv("RELEASE_HIGHLIGHT_MIN_ARTIST_LISTENS", "3"))
+    lastfm_data_source = os.getenv("LASTFM_DATA_SOURCE", "web").strip().lower()
+    lastfm_sync_enabled = os.getenv("LASTFM_SYNC_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+    lastfm_profile_dir = os.getenv("LASTFM_PROFILE_DIR", ".lastfm_profile").strip()
+    lastfm_sync_lookback_days = int(os.getenv("LASTFM_SYNC_LOOKBACK_DAYS", "30"))
+    lastfm_sync_max_pages = int(os.getenv("LASTFM_SYNC_MAX_PAGES", "150"))
+    lastfm_sync_timeout_seconds = int(os.getenv("LASTFM_SYNC_TIMEOUT_SECONDS", "40"))
+    lastfm_timestamp_offset_minutes = int(os.getenv("LASTFM_TIMESTAMP_OFFSET_MINUTES", "-60"))
+    lastfm_display_timezone = os.getenv("LASTFM_DISPLAY_TIMEZONE", "").strip()
+    scrobble_store_path = os.getenv("SCROBBLE_STORE_PATH", ".scrobbles.jsonl").strip()
+    lastfm_sync_state_path = os.getenv("LASTFM_SYNC_STATE_PATH", ".lastfm_sync_state.json").strip()
+    recommendations_enabled = os.getenv("RECOMMENDATIONS_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+    aoty_genres_enabled = os.getenv("AOTY_GENRES_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+    aoty_genres_cache_path = os.getenv("AOTY_GENRES_CACHE_PATH", ".aoty_genres.json").strip()
 
-    if not api_key:
-        raise ValueError("LASTFM_API_KEY is required.")
     if not username:
         raise ValueError("LASTFM_USERNAME is required.")
+    if lastfm_data_source not in {"web", "api"}:
+        raise ValueError("LASTFM_DATA_SOURCE must be one of: web, api.")
+    if lastfm_data_source == "api" and not api_key:
+        raise ValueError("LASTFM_DATA_SOURCE=api requires LASTFM_API_KEY.")
     if not base_url:
         raise ValueError("LASTFM_BASE_URL is required.")
+    if not lastfm_profile_dir:
+        raise ValueError("LASTFM_PROFILE_DIR is required.")
+    if not scrobble_store_path:
+        raise ValueError("SCROBBLE_STORE_PATH is required.")
+    if not lastfm_sync_state_path:
+        raise ValueError("LASTFM_SYNC_STATE_PATH is required.")
+    if lastfm_sync_lookback_days <= 0:
+        raise ValueError("LASTFM_SYNC_LOOKBACK_DAYS must be greater than 0.")
+    if lastfm_sync_max_pages <= 0:
+        raise ValueError("LASTFM_SYNC_MAX_PAGES must be greater than 0.")
+    if lastfm_sync_timeout_seconds <= 0:
+        raise ValueError("LASTFM_SYNC_TIMEOUT_SECONDS must be greater than 0.")
+    if not -24 * 60 <= lastfm_timestamp_offset_minutes <= 24 * 60:
+        raise ValueError("LASTFM_TIMESTAMP_OFFSET_MINUTES must be in range -1440..1440.")
+    if lastfm_display_timezone:
+        try:
+            ZoneInfo(lastfm_display_timezone)
+        except Exception as exc:
+            raise ValueError(f"LASTFM_DISPLAY_TIMEZONE is invalid: {lastfm_display_timezone}") from exc
     if not 0 <= friday_run_hour <= 23:
         raise ValueError("FRIDAY_RUN_HOUR must be in range 0..23.")
     if not 0 <= friday_run_minute <= 59:
@@ -160,4 +208,17 @@ def load_config() -> AppConfig:
         listening_history_path=listening_history_path,
         listening_history_refresh_days=listening_history_refresh_days,
         release_highlight_min_artist_listens=release_highlight_min_artist_listens,
+        lastfm_data_source=lastfm_data_source,
+        lastfm_sync_enabled=lastfm_sync_enabled,
+        lastfm_profile_dir=lastfm_profile_dir,
+        lastfm_sync_lookback_days=lastfm_sync_lookback_days,
+        lastfm_sync_max_pages=lastfm_sync_max_pages,
+        lastfm_sync_timeout_seconds=lastfm_sync_timeout_seconds,
+        lastfm_timestamp_offset_minutes=lastfm_timestamp_offset_minutes,
+        lastfm_display_timezone=lastfm_display_timezone,
+        scrobble_store_path=scrobble_store_path,
+        lastfm_sync_state_path=lastfm_sync_state_path,
+        recommendations_enabled=recommendations_enabled,
+        aoty_genres_enabled=aoty_genres_enabled,
+        aoty_genres_cache_path=aoty_genres_cache_path,
     )

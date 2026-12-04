@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import unicodedata
@@ -9,6 +10,8 @@ from urllib.parse import unquote, urljoin
 
 import requests
 from bs4 import BeautifulSoup, Tag
+
+from .browser_fetch_many import fetch_many_with_browser
 
 
 def _base_headers() -> dict[str, str]:
@@ -430,3 +433,113 @@ def fetch_top_weekly_releases(
     )
     ranked_aoty = _dedupe_and_rank(aoty_rows, limit=limit)
     return ranked_aoty if ranked_aoty else []
+
+
+def parse_aoty_genres(html: str) -> list[str]:
+    soup = BeautifulSoup(html, "html.parser")
+    genres: list[str] = []
+    seen: set[str] = set()
+    stack: list[Any] = []
+    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        raw = script.string or script.get_text(strip=True)
+        if not raw:
+            continue
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        stack.append(payload)
+
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+            continue
+        if not isinstance(node, dict):
+            continue
+        stack.extend(node.values())
+        if "musicalbum" not in str(node.get("@type", "")).lower():
+            continue
+        raw_genre = node.get("genre")
+        if isinstance(raw_genre, str):
+            raw_genre = [raw_genre]
+        if not isinstance(raw_genre, list):
+            continue
+        for value in raw_genre:
+            genre = str(value).strip()
+            key = genre.lower()
+            if genre and key not in seen:
+                seen.add(key)
+                genres.append(genre)
+    return genres
+
+
+def _load_genre_cache(path: str) -> dict[str, list[str]]:
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as file:
+            payload = json.load(file)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    cache: dict[str, list[str]] = {}
+    for url, values in payload.items():
+        if isinstance(values, list):
+            cache[str(url)] = [str(value) for value in values if str(value).strip()]
+    return cache
+
+
+def _write_genre_cache(path: str, cache: dict[str, list[str]]) -> None:
+    if not path:
+        return
+    output_dir = os.path.dirname(path)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+    temp_path = path + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as file:
+        json.dump(cache, file, indent=2, ensure_ascii=False)
+    os.replace(temp_path, path)
+
+
+def fetch_aoty_genres(
+    releases: list[dict[str, Any]],
+    *,
+    browser_enabled: bool = False,
+    browser_headless: bool = False,
+    browser_timeout_seconds: int = 40,
+    cache_path: str = "",
+) -> dict[str, list[str]]:
+    urls: list[str] = []
+    for release in releases:
+        url = str(release.get("url", "")).strip()
+        if url.startswith(("http://", "https://")) and url not in urls:
+            urls.append(url)
+    if not urls:
+        return {}
+
+    cache = _load_genre_cache(cache_path)
+    missing = [url for url in urls if url not in cache]
+    if missing and browser_enabled:
+        pages = fetch_many_with_browser(
+            missing,
+            headless=browser_headless,
+            timeout_seconds=min(browser_timeout_seconds, 20),
+            ready_marker="musicalbum",
+        )
+        updated = False
+        for page in pages:
+            url = str(page.get("url", "")).strip()
+            html = str(page.get("html", ""))
+            genres = parse_aoty_genres(html) if html else []
+            if url and genres:
+                cache[url] = genres
+                updated = True
+        if updated:
+            try:
+                _write_genre_cache(cache_path, cache)
+            except OSError:
+                pass
+
+    return {url: cache.get(url, []) for url in urls}

@@ -102,6 +102,36 @@ def _write_cache(path: str, artist_listen_counts: dict[str, int], total_scrobble
         json.dump(payload, file, indent=2)
 
 
+def history_baseline_timestamp(history_path: str) -> int | None:
+    last_updated, _ = _load_cached_listening_history(history_path)
+    if not last_updated:
+        return None
+    try:
+        timestamp = datetime.fromisoformat(last_updated)
+    except ValueError:
+        return None
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    return int(timestamp.timestamp())
+
+
+def get_artist_listen_counts_from_store(
+    store: Any,
+    history_path: str,
+) -> tuple[dict[str, int], dict[str, int]]:
+    _, baseline_counts = _load_cached_listening_history(history_path)
+    counts = dict(baseline_counts)
+    new_counts = store.artist_counts()
+    for artist, count in new_counts.items():
+        counts[artist] = counts.get(artist, 0) + int(count)
+    stats = {
+        "baseline_artists": len(baseline_counts),
+        "new_artists": len(new_counts),
+        "new_scrobbles": len(store.load()),
+    }
+    return counts, stats
+
+
 def get_artist_listen_counts(
     client: LastFMClient,
     history_path: str,

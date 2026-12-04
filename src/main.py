@@ -8,15 +8,21 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from .aoty import fetch_top_weekly_releases, normalize_album_key
-from .analyzer import current_week_window, summarize_week
+from .aoty import fetch_aoty_genres, fetch_top_weekly_releases, normalize_album_key
+from .analyzer import current_week_window, summarize_tracks, summarize_week
 from .config import load_config
 from .emailer import send_report_email
 from .lastfm import LastFMClient
-from .listening_history import artist_listen_count, get_artist_listen_counts
+from .lastfm_web import SyncResult, lastfm_login, parse_since, sync_scrobbles
+from .listening_history import (
+    artist_listen_count,
+    get_artist_listen_counts,
+    get_artist_listen_counts_from_store,
+)
 from .recommender import recommend_albums
 from .report import render_email_html, render_markdown, write_report
 from .rym import get_rym_ratings
+from .scrobble_store import ScrobbleStore
 
 
 STATE_FILE = ".report_state.json"
@@ -97,7 +103,7 @@ def _release_flags(release: dict, artist_listen_counts: dict[str, int]) -> dict[
 
 
 def _annotate_and_filter_releases(
-    client: LastFMClient,
+    client: LastFMClient | None,
     releases: list[dict],
     artist_listen_counts: dict[str, int],
 ) -> list[dict]:
@@ -116,16 +122,17 @@ def _annotate_and_filter_releases(
         if cached is None:
             album_tags: list[str] = []
             artist_tags: list[str] = []
-            if artist and album:
-                try:
-                    album_tags = client.get_album_tags(artist, album, limit=ALBUM_TAG_LIMIT)
-                except Exception:
-                    album_tags = []
-            if artist:
-                try:
-                    artist_tags = client.get_artist_tags(artist, limit=ARTIST_TAG_LIMIT)
-                except Exception:
-                    artist_tags = []
+            if client is not None:
+                if artist and album:
+                    try:
+                        album_tags = client.get_album_tags(artist, album, limit=ALBUM_TAG_LIMIT)
+                    except Exception:
+                        album_tags = []
+                if artist:
+                    try:
+                        artist_tags = client.get_artist_tags(artist, limit=ARTIST_TAG_LIMIT)
+                    except Exception:
+                        artist_tags = []
             tags = _merge_tags(album_tags, artist_tags)
             if album_tags and artist_tags:
                 source = "album+artist"
@@ -153,6 +160,66 @@ def _annotate_and_filter_releases(
         row["tag_source"] = source
         out.append(row)
     return out
+
+
+def _attach_aoty_genres(
+    releases: list[dict],
+    *,
+    browser_enabled: bool,
+    browser_headless: bool,
+    browser_timeout_seconds: int,
+    cache_path: str,
+) -> str:
+    if not releases:
+        return "empty"
+    try:
+        genre_map = fetch_aoty_genres(
+            releases,
+            browser_enabled=browser_enabled,
+            browser_headless=browser_headless,
+            browser_timeout_seconds=browser_timeout_seconds,
+            cache_path=cache_path,
+        )
+    except Exception as exc:
+        for row in releases:
+            row["tags"] = []
+            row["tag_source"] = "none"
+            row["is_metal_tagged"] = False
+        return f"error: {type(exc).__name__}: {exc}"
+
+    matched = 0
+    for row in releases:
+        url = str(row.get("url", "")).strip()
+        genres = genre_map.get(url, [])
+        row["tags"] = list(genres)
+        row["tag_source"] = "aoty" if genres else "none"
+        row["is_metal_tagged"] = _is_metal_tagged(genres)
+        if genres:
+            matched += 1
+    return f"ok ({matched}/{len(releases)} with genres)"
+
+
+def _scrobble_coverage(store: ScrobbleStore, window) -> str:
+    scrobbles = store.between(window.start, window.end)
+    if not scrobbles:
+        return "0.0/7.0 days"
+    start_ts = int(window.start.timestamp())
+    end_ts = int(window.end.timestamp())
+    first = min(item.uts for item in scrobbles)
+    last = max(item.uts for item in scrobbles)
+    covered = max(0, min(last, end_ts) - max(first, start_ts))
+    total = max(1, end_ts - start_ts)
+    return f"{covered / 86400:.1f}/{total / 86400:.1f} days"
+
+
+def _sync_debug_note(result: SyncResult) -> str:
+    note = (
+        f"Last.fm sync: {result.status} "
+        f"(fetched={result.fetched}, new={result.added}, pages={result.pages})"
+    )
+    if result.error:
+        note += f" | {result.error.splitlines()[-1][:300]}"
+    return note
 
 
 def _attach_rym_ratings(releases: list[dict], lookup: dict[str, dict]) -> None:
@@ -235,11 +302,45 @@ def _drop_recommendations_in_release_section(
     return out
 
 
-def run_once() -> str:
+def run_once(max_pages: int | None = None) -> str:
     config = load_config()
-    client = LastFMClient(config.api_key, config.username, config.base_url)
     window = current_week_window(config.timezone)
-    summary, week_tracks = summarize_week(client, window)
+    data_source = config.lastfm_data_source
+    client: LastFMClient | None = None
+    store: ScrobbleStore | None = None
+    sync_result = SyncResult(status="skipped")
+    history_stats: dict = {}
+
+    if data_source == "api":
+        client = LastFMClient(config.api_key, config.username, config.base_url)
+        summary, week_tracks = summarize_week(client, window)
+        try:
+            artist_listen_counts, _ = get_artist_listen_counts(
+                client,
+                history_path=config.listening_history_path,
+                refresh_days=config.listening_history_refresh_days,
+            )
+        except Exception:
+            artist_listen_counts = {}
+    else:
+        store = ScrobbleStore(config.scrobble_store_path)
+        if config.lastfm_sync_enabled:
+            sync_result = sync_scrobbles(config, store, max_pages=max_pages)
+        else:
+            sync_result = SyncResult(status="disabled")
+        week_tracks = [
+            item.as_lastfm_track() for item in store.between(window.start, window.end)
+        ]
+        summary, week_tracks = summarize_tracks(week_tracks, window)
+        try:
+            artist_listen_counts, history_stats = get_artist_listen_counts_from_store(
+                store,
+                config.listening_history_path,
+            )
+        except Exception:
+            artist_listen_counts = {}
+            history_stats = {}
+
     aoty_status = "ok"
     try:
         weekly_releases_all = fetch_top_weekly_releases(
@@ -254,19 +355,22 @@ def run_once() -> str:
     except Exception as exc:
         weekly_releases_all = []
         aoty_status = f"error: {type(exc).__name__}: {exc}"
-    try:
-        artist_listen_counts, _ = get_artist_listen_counts(
-            client,
-            history_path=config.listening_history_path,
-            refresh_days=config.listening_history_refresh_days,
-        )
-    except Exception:
-        artist_listen_counts = {}
+
     weekly_releases = _annotate_and_filter_releases(
         client=client,
         releases=weekly_releases_all,
         artist_listen_counts=artist_listen_counts,
     )
+    aoty_genre_status = "disabled"
+    if data_source == "web" and config.aoty_genres_enabled:
+        aoty_genre_status = _attach_aoty_genres(
+            weekly_releases,
+            browser_enabled=config.aoty_browser_enabled,
+            browser_headless=config.aoty_browser_headless,
+            browser_timeout_seconds=config.aoty_browser_timeout_seconds,
+            cache_path=config.aoty_genres_cache_path,
+        )
+
     rym_status = "disabled"
     rym_stats: dict = {}
     if config.rym_enabled:
@@ -287,32 +391,49 @@ def run_once() -> str:
             rym_status = f"error: {type(exc).__name__}: {exc}"
         _attach_rym_ratings(weekly_releases, rym_lookup)
         _annotate_rym_highlights(weekly_releases)
-    recommendation_fetch_limit = max(config.recommendation_limit * 3, config.recommendation_limit + 8)
-    recommendations = recommend_albums(
-        client,
-        week_tracks=week_tracks,
-        weekly_releases=[],
-        low_history_threshold=config.low_history_threshold,
-        limit=recommendation_fetch_limit,
-        llm_enabled=config.llm_enabled,
-        llm_provider=config.llm_provider,
-        llm_api_key=config.llm_api_key,
-        llm_model=config.llm_model,
-        ollama_base_url=config.ollama_base_url,
-        ollama_model=config.ollama_model,
-        llm_timeout_seconds=config.llm_timeout_seconds,
-    )
-    recommendations = _drop_recommendations_in_release_section(
-        recommendations,
-        weekly_releases=weekly_releases_all,
-        limit=config.recommendation_limit,
-    )
-    recommendations = _enrich_recommendations_with_aoty(recommendations, weekly_releases_all)
+
+    recommendations: list[dict] = []
+    recommendations_status = "disabled"
+    if config.recommendations_enabled:
+        if client is None:
+            recommendations_status = "skipped (requires LASTFM_DATA_SOURCE=api)"
+        else:
+            recommendation_fetch_limit = max(
+                config.recommendation_limit * 3,
+                config.recommendation_limit + 8,
+            )
+            recommendations = recommend_albums(
+                client,
+                week_tracks=week_tracks,
+                weekly_releases=[],
+                low_history_threshold=config.low_history_threshold,
+                limit=recommendation_fetch_limit,
+                llm_enabled=config.llm_enabled,
+                llm_provider=config.llm_provider,
+                llm_api_key=config.llm_api_key,
+                llm_model=config.llm_model,
+                ollama_base_url=config.ollama_base_url,
+                ollama_model=config.ollama_model,
+                llm_timeout_seconds=config.llm_timeout_seconds,
+            )
+            recommendations = _drop_recommendations_in_release_section(
+                recommendations,
+                weekly_releases=weekly_releases_all,
+                limit=config.recommendation_limit,
+            )
+            recommendations = _enrich_recommendations_with_aoty(
+                recommendations,
+                weekly_releases_all,
+            )
+            recommendations_status = f"enabled ({len(recommendations)})"
+
     release_page_url = "https://rateyourmusic.com/new-music/"
     debug_notes = [
+        f"Last.fm data source: {data_source}",
         f"AOTY base URL: {config.aoty_base_url}",
         f"AOTY fetch: {aoty_status}",
         f"AOTY browser fallback: enabled={config.aoty_browser_enabled} headless={config.aoty_browser_headless} timeout={config.aoty_browser_timeout_seconds}s",
+        f"AOTY genres: {aoty_genre_status}",
         f"Releases before filtering: {len(weekly_releases_all)}",
         f"RYM fetch: {rym_status}",
         f"RYM enriched rows: {sum(1 for row in weekly_releases if row.get('rym_score'))}"
@@ -321,6 +442,18 @@ def run_once() -> str:
         f"LLM enabled: {config.llm_enabled} (provider: {config.llm_provider})",
         f"Email enabled: {config.email_enabled}",
     ]
+    if recommendations_status.startswith("skipped"):
+        debug_notes.append(f"Recommendations: {recommendations_status}")
+    if data_source == "web" and store is not None:
+        debug_notes.extend(
+            [
+                _sync_debug_note(sync_result),
+                f"Scrobble store: {len(store.load())} scrobbles, coverage {_scrobble_coverage(store, window)}",
+                f"History: baseline artists={history_stats.get('baseline_artists', 0)},"
+                f" new scrobbles={history_stats.get('new_scrobbles', 0)}",
+                f"Last.fm timestamp offset: {config.lastfm_timestamp_offset_minutes} min",
+            ]
+        )
     content = render_markdown(
         config.username,
         window,
@@ -331,6 +464,7 @@ def run_once() -> str:
         release_highlight_min_artist_listens=config.release_highlight_min_artist_listens,
         release_page_url=release_page_url,
         debug_notes=debug_notes,
+        recommendations_enabled=config.recommendations_enabled,
     )
     html_content = render_email_html(
         config.username,
@@ -341,6 +475,7 @@ def run_once() -> str:
         artist_listen_counts=artist_listen_counts,
         release_highlight_min_artist_listens=config.release_highlight_min_artist_listens,
         release_page_url=release_page_url,
+        recommendations_enabled=config.recommendations_enabled,
     )
     path = write_report(config.output_dir, window, content)
     if config.email_enabled:
@@ -380,14 +515,44 @@ def run_scheduler(check_interval_seconds: int = 60) -> None:
         now = datetime.now(tz)
         at_or_after_target = (now.hour, now.minute) >= (config.friday_run_hour, config.friday_run_minute)
         if now.weekday() == 4 and at_or_after_target and not already_ran_this_week(config.timezone):
-            path = run_once()
-            mark_ran()
-            print(f"Generated weekly report: {path}")
+            try:
+                path = run_once()
+                mark_ran()
+                print(f"Generated weekly report: {path}")
+            except Exception as exc:
+                print(f"Scheduled run failed: {exc}", file=sys.stderr)
         time.sleep(check_interval_seconds)
 
 
+def _run_sync(since: str, max_pages: int) -> int:
+    config = load_config()
+    store = ScrobbleStore(config.scrobble_store_path)
+    since_ts = parse_since(since) if since else None
+    result = sync_scrobbles(
+        config,
+        store,
+        since_ts=since_ts,
+        max_pages=max_pages or None,
+    )
+    print(
+        f"Last.fm sync: {result.status} "
+        f"(fetched={result.fetched}, new={result.added}, pages={result.pages})"
+    )
+    if result.error:
+        print(result.error, file=sys.stderr)
+    if result.status in {"login_required", "blocked"}:
+        print(
+            "Bitte einmal `python -m src.main --lastfm-login` ausführen "
+            "und im geöffneten Chrome-Fenster einloggen.",
+            file=sys.stderr,
+        )
+    return 0 if result.status in {"ok", "empty", "max_pages"} else 1
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Weekly Last.fm summary and recommendations.")
+    parser = argparse.ArgumentParser(
+        description="Weekly Last.fm summary, release highlights and optional recommendations."
+    )
     parser.add_argument(
         "--schedule",
         action="store_true",
@@ -399,14 +564,46 @@ def main() -> None:
         default=60,
         help="Used with --schedule. Number of seconds between checks.",
     )
+    parser.add_argument(
+        "--sync",
+        action="store_true",
+        help="Only sync Last.fm scrobbles, do not generate a report.",
+    )
+    parser.add_argument(
+        "--backfill-since",
+        default="",
+        help="Used with --sync. ISO date/time or Unix timestamp to backfill from.",
+    )
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=0,
+        help="Override the maximum number of Last.fm library pages per run.",
+    )
+    parser.add_argument(
+        "--lastfm-login",
+        action="store_true",
+        help="Open the dedicated Chrome profile and log in to Last.fm once.",
+    )
     args = parser.parse_args()
+    if args.max_pages < 0:
+        parser.error("--max-pages must be zero or greater.")
 
     try:
+        if args.lastfm_login:
+            config = load_config()
+            if not lastfm_login(config.lastfm_profile_dir, config.username):
+                sys.exit(1)
+            return
+
+        if args.sync:
+            sys.exit(_run_sync(args.backfill_since, args.max_pages))
+
         if args.schedule:
             run_scheduler(check_interval_seconds=args.check_interval_seconds)
             return
 
-        path = run_once()
+        path = run_once(max_pages=args.max_pages or None)
         print(f"Generated report: {path}")
     except Exception as exc:
         print(f"Run failed: {exc}", file=sys.stderr)

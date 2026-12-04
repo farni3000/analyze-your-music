@@ -5,7 +5,11 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from src.listening_history import artist_listen_count, get_artist_listen_counts
+from src.listening_history import (
+    artist_listen_count,
+    get_artist_listen_counts,
+    get_artist_listen_counts_from_store,
+)
 
 
 class _StubClient:
@@ -21,6 +25,18 @@ class _FailingClient:
     def get_top_artists_overall(self, limit=1000):
         del limit
         raise AssertionError("get_top_artists_overall should not have been called")
+
+
+class _StubStore:
+    def __init__(self, counts, scrobble_count):
+        self._counts = counts
+        self._scrobble_count = scrobble_count
+
+    def artist_counts(self):
+        return dict(self._counts)
+
+    def load(self):
+        return [object()] * self._scrobble_count
 
 
 class ListeningHistoryTests(unittest.TestCase):
@@ -76,6 +92,27 @@ class ListeningHistoryTests(unittest.TestCase):
             with open(path, "r", encoding="utf-8") as file:
                 reloaded = json.load(file)
             self.assertEqual(reloaded["artist_listen_counts"]["caroline polachek"], 2)
+
+    def test_get_artist_listen_counts_from_store_merges_baseline(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = f"{temp_dir}/history.json"
+            payload = {
+                "last_updated": datetime.now(timezone.utc).isoformat(),
+                "artist_listen_counts": {"radiohead": 9, "burial": 2},
+                "total_scrobbles": 11,
+            }
+            with open(path, "w", encoding="utf-8") as file:
+                json.dump(payload, file)
+
+            store = _StubStore({"radiohead": 3, "soak": 4}, scrobble_count=7)
+            counts, stats = get_artist_listen_counts_from_store(store, path)
+
+            self.assertEqual(counts["radiohead"], 12)
+            self.assertEqual(counts["burial"], 2)
+            self.assertEqual(counts["soak"], 4)
+            self.assertEqual(stats["baseline_artists"], 2)
+            self.assertEqual(stats["new_artists"], 2)
+            self.assertEqual(stats["new_scrobbles"], 7)
 
 
 if __name__ == "__main__":

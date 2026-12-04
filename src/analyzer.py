@@ -35,8 +35,13 @@ def current_week_window(tz_name: str) -> WeeklyWindow:
 def summarize_week(client: LastFMClient, window: WeeklyWindow) -> tuple[WeeklySummary, list[dict]]:
     from_ts = int(window.start.timestamp())
     to_ts = int(window.end.timestamp())
+    tracks = client.get_recent_tracks(from_ts=from_ts, to_ts=to_ts)
+    return summarize_tracks(tracks, window)
+
+
+def summarize_tracks(tracks: list[dict], window: WeeklyWindow) -> tuple[WeeklySummary, list[dict]]:
     tracks = [
-        t for t in client.get_recent_tracks(from_ts=from_ts, to_ts=to_ts)
+        t for t in tracks
         if "@attr" not in t or t.get("@attr", {}).get("nowplaying") != "true"
     ]
 

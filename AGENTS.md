@@ -5,10 +5,15 @@ Guidance for AI coding agents working in this repository. Read this first.
 ## What this is
 
 "Last.fm Weekly Listening Analyzer" – a Python 3.9+ CLI app that builds a weekly
-listening report from the Last.fm API, enriches it with Album of the Year (AOTY)
-weekly releases, adds album recommendations (heuristic + optional LLM), writes
-markdown (and optional HTML) to `reports/`, and can email the result via Gmail
-SMTP. Run once or as a Friday scheduler loop.
+listening report, enriches it with Album of the Year (AOTY) weekly releases,
+writes markdown (and optional HTML) to `reports/`, and can email the result via
+Gmail SMTP. Run once or as a Friday scheduler loop.
+
+Since December 2026 the Last.fm read API requires Pro. The default
+`LASTFM_DATA_SOURCE=web` reads the Last.fm library pages through a dedicated
+logged-in Chrome profile and stores incremental scrobbles in `.scrobbles.jsonl`.
+The old API path and the recommendation code are preserved behind
+`LASTFM_DATA_SOURCE=api` / `RECOMMENDATIONS_ENABLED=true`.
 
 ## Runtime & setup
 
@@ -22,14 +27,18 @@ SMTP. Run once or as a Friday scheduler loop.
   ```
 - All settings come from environment variables loaded from `.env` (copied from
   `.env.example`) and parsed in `src/config.py` into a frozen `AppConfig`
-  dataclass. `LASTFM_API_KEY` and `LASTFM_USERNAME` are required.
+  dataclass. `LASTFM_USERNAME` is always required; `LASTFM_API_KEY` only when
+  `LASTFM_DATA_SOURCE=api`.
 
 ## Commands
 
 ```bash
 source .venv/bin/activate
-python3 -m src.main                          # generate one report now
+python3 -m src.main                          # sync + generate one report now
 python3 -m src.main --schedule               # Friday scheduler loop
+python3 -m src.main --sync                   # sync Last.fm scrobbles only
+python3 -m src.main --sync --backfill-since 2026-11-20
+python3 -m src.main --lastfm-login           # one-time login in .lastfm_profile
 python3 -m pytest                            # run tests (pytest + unittest)
 ```
 
@@ -55,10 +64,11 @@ python3 -m src.main
 ls -t reports | head -1
 ```
 
-Every markdown report ends with a `## Debug` section containing: AOTY fetch
-status, releases before filtering, LLM/email flags, included releases, metal-tag
-counts, tag-source distribution (`album`/`artist`/`none`), recommendation count,
-and a per-release tag dump. Add debug fields here rather than printing to stdout.
+Every markdown report ends with a `## Debug` section containing: Last.fm data
+source, sync status/coverage, AOTY fetch and genre status, releases before
+filtering, LLM/email flags, included releases, metal-tag counts, tag-source
+distribution (`aoty`/`album`/`artist`/`none`), recommendation status, and a
+per-release tag dump. Add debug fields here rather than printing to stdout.
 
 ## Repository layout
 
@@ -66,34 +76,46 @@ and a per-release tag dump. Add debug fields here rather than printing to stdout
 | --- | --- |
 | `src/config.py` | `.env` parsing → frozen `AppConfig`; validation errors raise `ValueError` |
 | `src/main.py` | Orchestration: `run_once()`, state file, Friday `run_scheduler()` |
-| `src/lastfm.py` | `LastFMClient`: all Last.fm API calls; retries + DNS-wait logic |
+| `src/lastfm.py` | `LastFMClient`: all Last.fm API calls; used only with `LASTFM_DATA_SOURCE=api` |
+| `src/lastfm_web.py` | Last.fm library scraper: parser, browser pagination, login, sync result |
+| `src/scrobble_store.py` | Append-only `.scrobbles.jsonl` store, dedupe, artist counts |
 | `src/analyzer.py` | Rolling 7-day window, `WeeklySummary` dataclass, top lists, day breakdown |
-| `src/listening_history.py` | Cached long-term artist listen counts (`.listening_history.json`) |
-| `src/recommender.py` | Similar-artist expansion + heuristic scoring + LLM album picks |
-| `src/aoty.py` | AOTY scraper: browser → HTML → JSON-LD → Jina fallbacks; dedupe/rank |
+| `src/listening_history.py` | Cached long-term artist counts (`.listening_history.json`) + store merge |
+| `src/recommender.py` | Similar-artist expansion + heuristic scoring + LLM album picks (API only) |
+| `src/aoty.py` | AOTY scraper: browser → HTML → JSON-LD → Jina fallbacks; genre parser/cache |
 | `src/rym.py` | Rate Your Music enrichment: new-music feed + per-artist discography lookup |
 | `src/browser_fetch.py` | Isolated undetected-chromedriver worker for Cloudflare-protected AOTY/RYM |
+| `src/browser_fetch_many.py` | Same worker, fetches multiple URLs in one Chrome session (AOTY genres) |
 | `src/llm.py` | Chat-completion helpers for Ollama + OpenAI; JSON-only responses |
 | `src/report.py` | Markdown + HTML rendering; `write_report()` saves under `reports/` |
 | `src/emailer.py` | `send_report_email()` via `smtplib.SMTP_SSL` (Gmail app password) |
-| `tests/` | `test_aoty.py` + `test_metal_filter.py` + `test_rym.py` (pytest style), `test_listening_history.py` (unittest) |
+| `tests/` | `test_aoty.py`, `test_aoty_genres.py`, `test_config.py`, `test_metal_filter.py`, `test_rym.py`, `test_lastfm_web.py`, `test_scrobble_store.py`, `test_report_highlights.py`, `test_report_recommendations.py` (pytest style), `test_listening_history.py` (unittest) |
 
 Runtime artifacts (gitignored): `reports/`, `.report_state.json`,
-`.listening_history.json`, `.env`.
+`.listening_history.json`, `.scrobbles.jsonl`, `.lastfm_sync_state.json`,
+`.aoty_genres.json`, `.lastfm_profile/`, `.env`.
 
 ## Data flow of one run (`run_once`)
 
-1. `current_week_window` → 7-day rolling window; `summarize_week` pulls recent tracks.
-2. `fetch_top_weekly_releases` (AOTY, limit 200) → filtered/annotated via
-   `_annotate_and_filter_releases` (inclusion flags + metal-tag check).
-3. `get_rym_ratings` (if `RYM_ENABLED`) enriches those rows with `rym_score`/
+1. `current_week_window` → 7-day rolling window.
+2. **Web source (default):** `sync_scrobbles` paginates the Last.fm library in
+   the dedicated profile, appends new scrobbles to `.scrobbles.jsonl`, then
+   `summarize_tracks` builds the summary from the store. Artist counts are the
+   `.listening_history.json` baseline plus the store (`get_artist_listen_counts_from_store`).
+   **API source:** `summarize_week` + `get_artist_listen_counts` as before.
+3. `fetch_top_weekly_releases` (AOTY, limit 200) → filtered/annotated via
+   `_annotate_and_filter_releases` (inclusion flags; API mode adds Last.fm tags).
+4. **Web source:** `_attach_aoty_genres` fetches the included releases' AOTY
+   album pages and sets `tags` / `tag_source=aoty` / `is_metal_tagged`.
+5. `get_rym_ratings` (if `RYM_ENABLED`) enriches those rows with `rym_score`/
    `rym_rating_count`/`rym_url`: RYM `/new-music/` first, then per-artist
    discography for the rest (`_attach_rym_ratings`).
-4. `get_artist_listen_counts` (cache read, refresh if older than refresh_days).
-5. `recommend_albums` → candidates from similar artists, optional LLM pick on top,
-   heuristic fill; drops albums with `album_playcount > 20` (`KNOWN_ALBUM_PLAYS_THRESHOLD`).
-6. Recommendations dropped when already in the release section; enriched with AOTY scores/URLs.
-7. `render_markdown` / `render_email_html` → `write_report` → optional email.
+6. Recommendations only if `RECOMMENDATIONS_ENABLED=true` and the API source is
+   active: `recommend_albums` → similar artists, optional LLM pick, heuristic
+   fill; drops albums with `album_playcount > 20` (`KNOWN_ALBUM_PLAYS_THRESHOLD`).
+7. Recommendations dropped when already in the release section; enriched with AOTY scores/URLs.
+8. `render_markdown` / `render_email_html` → `write_report` → optional email.
+   When recommendations are disabled, the section is omitted from both outputs.
 
 ## Key conventions & invariants
 
@@ -156,6 +178,29 @@ Runtime artifacts (gitignored): `reports/`, `.report_state.json`,
 - `RYM_MAX_ARTIST_LOOKUPS` caps the per-artist browser launches (each ~20–70 s);
   `RYM_ENABLED=false` skips enrichment. If the browser fallback is off, RYM
   enrichment reports `skipped (browser fallback disabled)`.
+- **Last.fm web source:** the public library page exposes only the latest 50
+  scrobbles; page 2+ requires a logged-in session. `src/lastfm_web.py` uses a
+  persistent Chrome profile (`LASTFM_PROFILE_DIR`) and paginates with
+  `from`/`to` windows. Headless Chrome is currently blocked ("Rate Limited"),
+  so the profile browser is always headed. Without a login the sync degrades to
+  page 1 and the report warns about partial coverage.
+- Scrobble identity uses a hash of `(uts, artist, album, track)`, not
+  `data-edit-scrobble-id`: Last.fm reuses that attribute for different rows, so
+  using it directly drops legitimate scrobbles.
+- Roon writes scrobbles about one hour in the future. `LASTFM_TIMESTAMP_OFFSET_MINUTES=-60`
+  is applied to parsed page timestamps; the browser timezone is forced to
+  `APP_TIMEZONE` (or `LASTFM_DISPLAY_TIMEZONE`) before navigating.
+- The report's artist counts are the long-term baseline plus the scrobble
+  store. Do not merge the store when `LASTFM_DATA_SOURCE=api`; the API counts
+  already include everything.
+- **AOTY tag source:** in web mode `_attach_aoty_genres` reads the `genre`
+  field from the JSON-LD on each included AOTY album page; `tag_source=aoty`.
+  The AOTY weekly page itself has no genres. RYM's rendering pages have no
+  genre fields. AOTY genres are cached in `.aoty_genres.json`.
+- Recommendations are disabled by default. `recommend_albums` and the LLM prompt
+  stay in `src/recommender.py`/`src/llm.py` for `LASTFM_DATA_SOURCE=api` +
+  `RECOMMENDATIONS_ENABLED=true`. In web mode `run_once` must not call the
+  recommender, and `report.py` must omit the section.
 - Network is unreliable: `LastFMClient._get` retries up to 8 times (429/5xx/DNS).
   New fetch code should degrade gracefully (empty list) rather than crash the run.
 - LLM output must be strict JSON (`{"recommendations": [...]}`); `_extract_json_object`
@@ -176,12 +221,14 @@ Releases that look metal-ish are rendered with the `metal-release` CSS class
 - `METAL_TAG_KEYWORDS` in `src/main.py` (currently `metal`, `doom`, `sludge`,
   `stoner`, `grunge`, `djent`, `grindcore`, `deathcore`) is matched
   case-insensitively as a substring against **every** tag.
-- Tags are the de-duplicated union of
+- In API mode, tags are the de-duplicated union of
   `LastFMClient.get_album_tags(..., limit=ALBUM_TAG_LIMIT=50)` and
   `get_artist_tags(..., limit=ARTIST_TAG_LIMIT=20)`. Album tags alone are often
   junk (a single year such as `2026`), so both sources are always consulted.
   `tag_source` is stored on the row as `album+artist` / `album` / `artist` /
   `none`.
+- In web mode, `_attach_aoty_genres` overwrites `tags` with the AOTY JSON-LD
+  genres and sets `tag_source=aoty` (or `none` when the page has no genre).
 - `_is_metal_tagged(tags)` is the single source of truth; add new keywords there
   and cover them in `tests/test_metal_filter.py`.
 - If a release is not grayed out, first check its `tags`/`tag_source` in the
@@ -214,13 +261,18 @@ for artist/album pages, so do not add a per-release `roon://` link.
 ## Config surface to know
 
 Config fields live in `src/config.py` (`AppConfig`). Notable knobs:
+`LASTFM_DATA_SOURCE` (`web`|`api`), `LASTFM_SYNC_ENABLED`,
+`LASTFM_PROFILE_DIR`, `LASTFM_SYNC_LOOKBACK_DAYS`, `LASTFM_SYNC_MAX_PAGES`,
+`LASTFM_SYNC_TIMEOUT_SECONDS`, `LASTFM_TIMESTAMP_OFFSET_MINUTES`,
+`LASTFM_DISPLAY_TIMEZONE`, `SCROBBLE_STORE_PATH`, `LASTFM_SYNC_STATE_PATH`,
+`RECOMMENDATIONS_ENABLED`, `AOTY_GENRES_ENABLED` / `AOTY_GENRES_CACHE_PATH`,
 `RECOMMENDATION_LIMIT` (default 4), `LOW_HISTORY_THRESHOLD`,
 `RELEASE_HIGHLIGHT_MIN_ARTIST_LISTENS`, `AOTY_BROWSER_ENABLED` /
 `AOTY_BROWSER_HEADLESS` / `AOTY_BROWSER_TIMEOUT_SECONDS`, `RYM_ENABLED` /
 `RYM_BROWSER_TIMEOUT_SECONDS` / `RYM_MAX_ARTIST_LOOKUPS`, `LLM_PROVIDER`
 (`ollama`|`openai`), `OLLAMA_*`, `EMAIL_ENABLED` + `SMTP_*`. When adding a
 setting, add the field to `AppConfig`, read it in `load_config()`, and mirror it
-in `.env.example`.
+in `.env.example`. `LASTFM_API_KEY` is only required for `LASTFM_DATA_SOURCE=api`.
 
 ## Useful search hints
 

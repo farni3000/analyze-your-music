@@ -80,6 +80,7 @@ def _debug_lines(
     weekly_releases: list[dict],
     artist_listen_counts: dict[str, int],
     debug_notes: list[str] | None = None,
+    recommendations_enabled: bool = True,
 ) -> list[str]:
     source_counts: dict[str, int] = {}
     metal_count = 0
@@ -96,7 +97,10 @@ def _debug_lines(
     lines.append(f"- Included releases: {len(weekly_releases)}")
     lines.append(f"- Metal-tagged releases: {metal_count}")
     lines.append(f"- Tag sources: {source_text}")
-    lines.append(f"- Recommendations: {len(recommendations)}")
+    if recommendations_enabled:
+        lines.append(f"- Recommendations: {len(recommendations)}")
+    else:
+        lines.append("- Recommendations: disabled")
     lines.append(f"- Cached artist listen counts: {len(artist_listen_counts)}")
     lines.append("")
     lines.append("### Per-release tags")
@@ -132,6 +136,7 @@ def render_markdown(
     release_highlight_min_artist_listens: int = 3,
     release_page_url: str = "https://rateyourmusic.com/new-music/",
     debug_notes: list[str] | None = None,
+    recommendations_enabled: bool = True,
 ) -> str:
     lines: list[str] = []
     artist_listen_counts = artist_listen_counts or {}
@@ -205,20 +210,29 @@ def render_markdown(
                 lines.append(f"{i}. {artist} - {album}{metal_tag} {details} - {url}{debug_suffix}")
             else:
                 lines.append(f"{i}. {artist} - {album}{metal_tag} {details}{debug_suffix}")
+    if recommendations_enabled:
+        lines.append("")
+        lines.append("## Album Recommendations")
+        if not recommendations:
+            lines.append("No recommendations were generated this week.")
+        else:
+            for i, rec in enumerate(recommendations[:4], start=1):
+                source = str(rec.get("source", rec.get("reason", "heuristic"))).strip() or "heuristic"
+                url = str(rec.get("aoty_url", "")).strip()
+                line = f"{i}. {rec['artist']} - {rec['album']} (source: {source})"
+                if url:
+                    line += f" - {url}"
+                lines.append(line)
     lines.append("")
-    lines.append("## Album Recommendations")
-    if not recommendations:
-        lines.append("No recommendations were generated this week.")
-    else:
-        for i, rec in enumerate(recommendations[:4], start=1):
-            source = str(rec.get("source", rec.get("reason", "heuristic"))).strip() or "heuristic"
-            url = str(rec.get("aoty_url", "")).strip()
-            line = f"{i}. {rec['artist']} - {rec['album']} (source: {source})"
-            if url:
-                line += f" - {url}"
-            lines.append(line)
-    lines.append("")
-    lines.extend(_debug_lines(recommendations, weekly_releases, artist_listen_counts, debug_notes))
+    lines.extend(
+        _debug_lines(
+            recommendations,
+            weekly_releases,
+            artist_listen_counts,
+            debug_notes,
+            recommendations_enabled=recommendations_enabled,
+        )
+    )
     lines.append("")
     lines.append(f"_Generated at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}_")
     lines.append("")
@@ -235,6 +249,7 @@ def render_email_html(
     artist_listen_counts: dict[str, int] | None = None,
     release_highlight_min_artist_listens: int = 3,
     release_page_url: str = "https://rateyourmusic.com/new-music/",
+    recommendations_enabled: bool = True,
 ) -> str:
     artist_listen_counts = artist_listen_counts or {}
     top_artists_html = _two_col_table_with_bars(summary.top_artists[:7], "Artist", "Plays")
@@ -285,20 +300,29 @@ def render_email_html(
     if not release_rows:
         release_rows.append("<tr><td colspan='8'>No releases matched the current inclusion rules this run.</td></tr>")
 
-    rec_rows: list[str] = []
-    for rec in recommendations[:4]:
-        source = str(rec.get("source", rec.get("reason", "heuristic"))).strip() or "heuristic"
-        url = str(rec.get("aoty_url", "")).strip()
-        album_cell = _esc(rec.get("album", "")) if not url else f"<a href='{_esc(url)}'>{_esc(rec.get('album', ''))}</a>"
-        rec_rows.append(
-            "<tr>"
-            f"<td>{_esc(rec.get('artist', ''))}</td>"
-            f"<td>{album_cell}</td>"
-            f"<td>{_esc(source)}</td>"
-            "</tr>"
+    recommendations_section = ""
+    if recommendations_enabled:
+        rec_rows: list[str] = []
+        for rec in recommendations[:4]:
+            source = str(rec.get("source", rec.get("reason", "heuristic"))).strip() or "heuristic"
+            url = str(rec.get("aoty_url", "")).strip()
+            album_cell = _esc(rec.get("album", "")) if not url else f"<a href='{_esc(url)}'>{_esc(rec.get('album', ''))}</a>"
+            rec_rows.append(
+                "<tr>"
+                f"<td>{_esc(rec.get('artist', ''))}</td>"
+                f"<td>{album_cell}</td>"
+                f"<td>{_esc(source)}</td>"
+                "</tr>"
+            )
+        if not rec_rows:
+            rec_rows.append("<tr><td colspan='3'>No recommendations generated this week.</td></tr>")
+        recommendations_section = (
+            '<div class="section">\n'
+            '      <h2>Album Recommendations</h2>\n'
+            '      <table><tr><th>Artist</th><th>Album</th><th>Source</th></tr>'
+            f'{"".join(rec_rows)}</table>\n'
+            '    </div>\n    '
         )
-    if not rec_rows:
-        rec_rows.append("<tr><td colspan='3'>No recommendations generated this week.</td></tr>")
 
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     period = f"{window.start.strftime('%Y-%m-%d %H:%M %Z')} to {window.end.strftime('%Y-%m-%d %H:%M %Z')}"
@@ -496,11 +520,7 @@ def render_email_html(
     <div class="section"><h2>Top Albums</h2><table>{top_albums_html}</table></div>
     <div class="section"><h2>Top Tracks</h2><table>{top_tracks_html}</table></div>
     <div class="section"><h2>Activity By Day</h2><table>{day_html}</table></div>
-    <div class="section">
-      <h2>Album Recommendations</h2>
-      <table><tr><th>Artist</th><th>Album</th><th>Source</th></tr>{"".join(rec_rows)}</table>
-    </div>
-    <div class="footer">Generated at {_esc(generated_at)}<br/>New releases page: <a href="{_esc(release_page_url)}">{_esc(release_page_url)}</a></div>
+    {recommendations_section}<div class="footer">Generated at {_esc(generated_at)}<br/>New releases page: <a href="{_esc(release_page_url)}">{_esc(release_page_url)}</a></div>
   </div>
 </body>
 </html>"""

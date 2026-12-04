@@ -6,4 +6,8 @@ __pycache__/
 reports/
 .report_state.json
 .listening_history.json
+.scrobbles.jsonl
+.lastfm_sync_state.json
+.aoty_genres.json
+.lastfm_profile/
 .DS_Store
